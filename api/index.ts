@@ -1,6 +1,7 @@
-import * as serverNamespace from "../dist/server.cjs";
+import { createRequire } from "node:module";
 
-const ns = serverNamespace as Record<string, any>;
+const require = createRequire(import.meta.url);
+const ns = require("../dist/server.cjs") as Record<string, any>;
 const app = ns.app ?? ns.default?.app ?? ns.default;
 
 export default app;
