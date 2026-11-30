@@ -104,6 +104,16 @@ export function clearAppSessionToken(): void {
   recentGetSnapshots.clear();
 }
 
+export function hasActiveBackendAuthToken(): boolean {
+  if (auth?.currentUser && !auth.currentUser.isAnonymous) {
+    return true;
+  }
+  if (inMemorySessionToken && !isTokenExpired(inMemorySessionToken)) {
+    return true;
+  }
+  return false;
+}
+
 function isTokenExpired(token: string, skewSeconds = 30): boolean {
   try {
     const parts = token.split(".");
@@ -157,6 +167,13 @@ export const authenticatedFetch = async (
   const hasBody = fetchOptions.body !== undefined && fetchOptions.body !== null;
   const buildHeaders = (token: string | null): Record<string, string> => {
     const incomingHeaders = { ...((fetchOptions.headers as Record<string, string>) || {}) };
+    // Never forward app/Firebase Bearer tokens in the standard Authorization header because
+    // Google Cloud Run / IAP edge proxies intercept Authorization and return 403 Forbidden HTML.
+    delete incomingHeaders.Authorization;
+    delete incomingHeaders.authorization;
+    delete incomingHeaders["X-App-Authorization"];
+    delete incomingHeaders["x-app-authorization"];
+
     const hasExplicitContentType = Object.keys(incomingHeaders).some(
       (k) => k.toLowerCase() === "content-type"
     );
@@ -167,9 +184,7 @@ export const authenticatedFetch = async (
         : {}),
     };
     if (token) {
-      baseHeaders.Authorization = `Bearer ${token}`;
-    } else if (baseHeaders.Authorization) {
-      delete baseHeaders.Authorization;
+      baseHeaders["X-App-Authorization"] = `Bearer ${token}`;
     }
     return baseHeaders;
   };
@@ -258,7 +273,7 @@ export const authenticatedFetch = async (
     const sharedPromise = (async (): Promise<CachedResponseSnapshot> => {
       let res = await executeNetworkFetch(idToken);
       if (
-        (res.status === 401 || res.status === 403) &&
+        res.status === 401 &&
         auth?.currentUser &&
         !auth.currentUser.isAnonymous
       ) {
@@ -327,7 +342,7 @@ export const authenticatedFetch = async (
     }
 
     if (
-      (response.status === 401 || response.status === 403) &&
+      response.status === 401 &&
       auth?.currentUser &&
       !auth.currentUser.isAnonymous
     ) {

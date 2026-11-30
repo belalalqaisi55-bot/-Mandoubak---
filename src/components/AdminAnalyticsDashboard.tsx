@@ -1,8 +1,8 @@
 import React, { useState, useEffect, useMemo } from "react";
-import { authenticatedFetch as fetch } from "../utils/authenticatedFetch";
+import { authenticatedFetch as fetch, hasActiveBackendAuthToken } from "../utils/authenticatedFetch";
 import { User, Notification, Visit, Order, StockReport, AppSettings } from "../types";
 import { collection, getDocs, doc, setDoc } from "firebase/firestore";
-import { db, isFirebaseConfigured, getDocsWithTimeout } from "../firebase";
+import { db, auth, isFirebaseConfigured, getDocsWithTimeout } from "../firebase";
 import { motion, AnimatePresence } from "motion/react";
 import {
   Users,
@@ -108,6 +108,9 @@ export const AdminAnalyticsDashboard: React.FC<AdminAnalyticsDashboardProps> = (
     setIsLoading(true);
     setFirestoreStatus("connecting");
     try {
+      if (auth && typeof auth.authStateReady === "function") {
+        await auth.authStateReady().catch(() => {});
+      }
       let directSuccess = false;
       if (isFirebaseConfigured && db) {
         try {
@@ -154,21 +157,33 @@ export const AdminAnalyticsDashboard: React.FC<AdminAnalyticsDashboardProps> = (
         }
       }
 
-      if (!directSuccess) {
+      if (!directSuccess && hasActiveBackendAuthToken()) {
+        const safeFetchArray = async (endpoint: string): Promise<any[]> => {
+          try {
+            const res = await fetch(endpoint, { silentNetworkLog: true });
+            const ct = res.headers.get("content-type") || "";
+            if (!res.ok || !ct.includes("application/json")) return [];
+            const data = await res.json();
+            return Array.isArray(data) ? data : [];
+          } catch {
+            return [];
+          }
+        };
+
         // Fallback to local API endpoints if Firestore direct is in offline mode
         const [rUsers, rNotifs, rVisits, rOrders, rReports] = await Promise.allSettled([
-          fetch("/api/users").then(r => r.json()),
-          fetch("/api/notifications").then(r => r.json()),
-          fetch("/api/visits").then(r => r.json()),
-          fetch("/api/orders").then(r => r.json()),
-          fetch("/api/stock-reports").then(r => r.json()),
+          safeFetchArray("/api/users"),
+          safeFetchArray("/api/notifications"),
+          safeFetchArray("/api/visits"),
+          safeFetchArray("/api/orders"),
+          safeFetchArray("/api/stock-reports"),
         ]);
 
-        if (rUsers.status === "fulfilled" && Array.isArray(rUsers.value) && rUsers.value.length > 0) setUsers(rUsers.value);
-        if (rNotifs.status === "fulfilled" && Array.isArray(rNotifs.value) && rNotifs.value.length > 0) setNotifications(rNotifs.value);
-        if (rVisits.status === "fulfilled" && Array.isArray(rVisits.value) && rVisits.value.length > 0) setVisits(rVisits.value);
-        if (rOrders.status === "fulfilled" && Array.isArray(rOrders.value) && rOrders.value.length > 0) setOrders(rOrders.value);
-        if (rReports.status === "fulfilled" && Array.isArray(rReports.value) && rReports.value.length > 0) setStockReports(rReports.value);
+        if (rUsers.status === "fulfilled" && rUsers.value.length > 0) setUsers(rUsers.value);
+        if (rNotifs.status === "fulfilled" && rNotifs.value.length > 0) setNotifications(rNotifs.value);
+        if (rVisits.status === "fulfilled" && rVisits.value.length > 0) setVisits(rVisits.value);
+        if (rOrders.status === "fulfilled" && rOrders.value.length > 0) setOrders(rOrders.value);
+        if (rReports.status === "fulfilled" && rReports.value.length > 0) setStockReports(rReports.value);
 
         setFirestoreStatus("connected");
       }

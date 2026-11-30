@@ -43,23 +43,23 @@ if (fs.existsSync(firebaseConfigPath)) {
   try {
     const config = JSON.parse(fs.readFileSync(firebaseConfigPath, "utf8"));
     if (config.projectId && config.projectId !== "remixed-project-id") {
-      if (getApps().length === 0) {
-        let serviceAccountCred: any = null;
-        const saJsonRaw = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
-        if (saJsonRaw && saJsonRaw.trim().startsWith("{")) {
-          try {
-            serviceAccountCred = JSON.parse(saJsonRaw);
-          } catch (parseErr: any) {
-            console.warn("Invalid FIREBASE_SERVICE_ACCOUNT_JSON format:", parseErr?.message || parseErr);
-          }
-        } else if (process.env.FIREBASE_CLIENT_EMAIL && process.env.FIREBASE_PRIVATE_KEY) {
-          serviceAccountCred = {
-            projectId: config.projectId,
-            clientEmail: process.env.FIREBASE_CLIENT_EMAIL,
-            privateKey: process.env.FIREBASE_PRIVATE_KEY.replace(/\\n/g, "\n"),
-          };
+      let serviceAccountCred: any = null;
+      const saJsonRaw = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+      if (saJsonRaw && saJsonRaw.trim().startsWith("{")) {
+        try {
+          serviceAccountCred = JSON.parse(saJsonRaw);
+        } catch (parseErr: any) {
+          console.warn("Invalid FIREBASE_SERVICE_ACCOUNT_JSON format:", parseErr?.message || parseErr);
         }
+      } else if (process.env.FIREBASE_CLIENT_EMAIL && process.env.FIREBASE_PRIVATE_KEY) {
+        serviceAccountCred = {
+          projectId: config.projectId,
+          clientEmail: process.env.FIREBASE_CLIENT_EMAIL,
+          privateKey: process.env.FIREBASE_PRIVATE_KEY.replace(/\\n/g, "\n"),
+        };
+      }
 
+      if (getApps().length === 0) {
         initializeAdminApp(
           serviceAccountCred
             ? {
@@ -71,27 +71,48 @@ if (fs.existsSync(firebaseConfigPath)) {
               }
         );
       }
-      if (config.firestoreDatabaseId && config.firestoreDatabaseId !== "(default)") {
-        dbAdmin = getFirestore(config.firestoreDatabaseId);
-      } else {
-        dbAdmin = getFirestore();
-      }
-      console.log("Firebase Admin initialized for project:", config.projectId, "Database:", config.firestoreDatabaseId || "(default)");
 
-      // Only enable Firebase Admin routes AFTER verifying server credentials (with a strict 3s timeout)
-      Promise.race([
-        dbAdmin.collection("products").limit(1).get(),
-        new Promise((_, reject) => setTimeout(() => reject(new Error("Firebase Admin probe timeout (>3000ms)")), 3000))
-      ])
-        .then(() => {
-          isFirebaseEnabled = true;
-          console.log("Firebase Admin server permissions verified.");
-        })
-        .catch((err: any) => {
-          console.log("Firebase Admin server credentials unauthenticated. API routes using local persistence. Reason:", err.message);
-          isFirebaseEnabled = false;
-          dbAdmin = null;
-        });
+      const hasExplicitServiceAccount = Boolean(
+        serviceAccountCred ||
+        (process.env.GOOGLE_APPLICATION_CREDENTIALS && fs.existsSync(process.env.GOOGLE_APPLICATION_CREDENTIALS))
+      );
+      const isGcpManagedRuntime = Boolean(
+        process.env.K_SERVICE ||
+        process.env.CLOUD_RUN_JOB ||
+        process.env.FUNCTION_TARGET ||
+        process.env.GAE_ENV ||
+        process.env.GOOGLE_CLOUD_PROJECT ||
+        process.env.GOOGLE_RUNTIME
+      );
+
+      if (!hasExplicitServiceAccount && !isGcpManagedRuntime) {
+        console.log("Firebase Admin initialized for token verification (project:", config.projectId, "). Local persistence active.");
+      } else {
+        if (config.firestoreDatabaseId && config.firestoreDatabaseId !== "(default)") {
+          dbAdmin = getFirestore(config.firestoreDatabaseId);
+        } else {
+          dbAdmin = getFirestore();
+        }
+        console.log("Firebase Admin initialized for project:", config.projectId, "Database:", config.firestoreDatabaseId || "(default)");
+
+        // Only enable Firebase Admin Firestore routes AFTER verifying server credentials (with a strict 3s timeout)
+        const probePromise = dbAdmin.collection("products").limit(1).get();
+        probePromise.catch(() => {});
+
+        Promise.race([
+          probePromise,
+          new Promise((_, reject) => setTimeout(() => reject(new Error("Firebase Admin probe timeout (>3000ms)")), 3000))
+        ])
+          .then(() => {
+            isFirebaseEnabled = true;
+            console.log("Firebase Admin server permissions verified.");
+          })
+          .catch((err: any) => {
+            console.log("Firebase Admin server credentials unauthenticated. API routes using local persistence. Reason:", err.message);
+            isFirebaseEnabled = false;
+            dbAdmin = null;
+          });
+      }
     } else {
       console.log("Firebase Admin skipped (default placeholder project ID detected). Running offline with local database storage.");
     }
@@ -117,11 +138,10 @@ app.use((req, res, next) => {
   if (origin) {
     res.header("Access-Control-Allow-Origin", origin);
     res.header("Access-Control-Allow-Credentials", "true");
-  } else {
-    res.header("Access-Control-Allow-Origin", "*");
+    res.header("Vary", "Origin");
   }
   res.header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
-  res.header("Access-Control-Allow-Headers", "Origin, X-Requested-With, Content-Type, Accept, Authorization, Cookie, Set-Cookie");
+  res.header("Access-Control-Allow-Headers", "Origin, X-Requested-With, Content-Type, Accept, Authorization, X-App-Authorization, Cookie, Set-Cookie");
   res.header("Access-Control-Expose-Headers", "Set-Cookie");
   if (req.method === "OPTIONS") {
     return res.sendStatus(200);
@@ -198,6 +218,18 @@ function isRepIdentity(email?: string, phone?: string, uid?: string): boolean {
   );
 }
 
+function extractBearerToken(req: express.Request): string | null {
+  const xAppAuth = req.headers["x-app-authorization"];
+  const rawHeader =
+    (typeof xAppAuth === "string" ? xAppAuth : Array.isArray(xAppAuth) ? xAppAuth[0] : undefined) ||
+    req.headers.authorization;
+  if (!rawHeader || !rawHeader.startsWith("Bearer ")) {
+    return null;
+  }
+  const token = rawHeader.split("Bearer ")[1]?.trim();
+  return token || null;
+}
+
 async function resolveAuthenticatedIdentity(req: express.Request): Promise<{
   uid: string;
   role: "rep" | "admin" | "pharmacy" | "doctor";
@@ -205,11 +237,7 @@ async function resolveAuthenticatedIdentity(req: express.Request): Promise<{
   phone?: string;
   firebaseUser?: any;
 } | null> {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith("Bearer ")) {
-    return null;
-  }
-  const token = authHeader.split("Bearer ")[1]?.trim();
+  const token = extractBearerToken(req);
   if (!token) {
     return null;
   }
@@ -269,8 +297,8 @@ async function resolveAuthenticatedIdentity(req: express.Request): Promise<{
 
 // --- AUTHENTICATION MIDDLEWARE ---
 const verifyToken = async (req: express.Request, res: express.Response, next: express.NextFunction) => {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith("Bearer ")) {
+  const token = extractBearerToken(req);
+  if (!token) {
     return res.status(401).json({ error: "Unauthorized: No token provided" });
   }
   try {

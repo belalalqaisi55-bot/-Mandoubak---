@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef } from "react";
-import { authenticatedFetch as fetch, setAppSessionToken, clearAppSessionToken } from "./utils/authenticatedFetch";
+import { authenticatedFetch as fetch, setAppSessionToken, clearAppSessionToken, hasActiveBackendAuthToken } from "./utils/authenticatedFetch";
 import { Product, StockReport, Order, OrderItem, User, UserPermissions, Visit, VisitTask, Notification, AppSettings, Agreement, DeviceContact, DeviceInfo, Complaint, ComplaintStatus, ComplaintType, ComplaintPriority } from "./types";
 import { DEFAULT_PRODUCTS } from "./data/defaultProducts";
 import { DEFAULT_CLIENTS } from "./data/defaultClients";
@@ -3166,14 +3166,21 @@ export default function App() {
       let backendFetched = false;
       const isOnline = typeof navigator === "undefined" || navigator.onLine !== false;
 
-      // 1. Fetch from backend API when online
-      if (isOnline) {
+      // 1. Fetch from backend API when online and a valid backend credential is available
+      if (auth && typeof auth.authStateReady === "function") {
+        try {
+          await auth.authStateReady();
+        } catch {
+          // Ignore auth state wait error
+        }
+      }
+      if (isOnline && hasActiveBackendAuthToken()) {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(new DOMException("Request timed out", "AbortError")), 8000);
         try {
           const r = await fetch("/api/users", {
             signal: controller.signal,
-            silentNetworkLog: options?.silent,
+            silentNetworkLog: options?.silent ?? (isFirebaseConfigured && Boolean(db)),
           });
           const ct = r.headers.get("content-type") || "";
           if (r.ok && ct.includes("application/json")) {
