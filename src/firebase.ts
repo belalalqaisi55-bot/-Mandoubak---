@@ -230,7 +230,11 @@ if (isFirebaseConfigured) {
       isAnalyticsSupported()
         .then((supported) => {
           if (supported && app) {
-            analytics = getAnalytics(app);
+            try {
+              analytics = getAnalytics(app);
+            } catch {
+              // Ignore analytics init notice in restricted WebViews
+            }
           }
         })
         .catch(() => {

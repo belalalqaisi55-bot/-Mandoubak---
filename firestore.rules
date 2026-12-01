@@ -1,12 +1,92 @@
 rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model (Synchronized with firebase-blueprint.json)
+// ===============================================================
+//
+// Collection: users
+// Document ID: {userId} (Firebase Auth UID or 'u_rep' for primary representative)
+// Fields:
+//   - id: string (required, <= 128, immutable for non-privileged owners)
+//   - name: string (required, 1..128)
+//   - role: string (required, enum: pharmacy|doctor|rep|admin, immutable for non-privileged)
+//   - userId, phone, email, entityName, location, notes, avatar, isApproved, status,
+//     confirmationCode, deviceRegistered, fcmToken, fcmTokens, fcmUpdatedAt,
+//     orcidId, permissions, createdAt, updatedAt (optional, strictly bounded)
+//
+// Collection: products
+// Document ID: {productId}
+// Fields: id, name (required); scientificName, activeIngredient, dosageForm, category,
+//   price, unit, bonus, description, image, imageUrl, qrCode, barcode, stock,
+//   lowStockThreshold, isAvailable, createdAt, updatedAt (optional, strictly bounded)
+//
+// Collection: settings
+// Document ID: {settingId} (e.g., app_config)
+// Fields: requireApprovalForNewClients, requireApprovalForNewAccounts,
+//   singlePhonePerDevice, autoApproveKnownNumbers, enableVisitTracking,
+//   drProfileAvatar, productCategories, categoryColors, updatedAt
+//   (Never stores adminPasscodeHash or geminiWebhookSecret)
+//
+// Collection: notifications
+// Document ID: {notificationId}
+// Fields: id, title, message (required); type, targetClientId, targetUserId,
+//   targetClientName, sentVia, deliveryStatus, isArchived, archivedAt, createdAt, updatedAt
+//
+// Collection: orders
+// Document ID: {orderId}
+// Fields: id, status (required); clientId, userId, clientName, entityName, items,
+//   total, notes, syncStatus, syncedAt, syncError, isArchived, archivedAt,
+//   createdAt, respondedAt, approvedAt, completedAt, updatedAt
+//
+// Collection: stockReports
+// Document ID: {reportId}
+// Fields: id, productId, remainingQty (required, >= 0); clientId, userId, clientName,
+//   entityName, productName, repNotes, reportedAt, syncStatus, syncedAt, syncError,
+//   isCritical, isWarning, urgencyLevel, criticalAlertThreshold, auditedByRepId,
+//   auditedByRepName, clientPhone, location, updatedAt
+//
+// Collection: visits
+// Document ID: {visitId}
+// Fields: id, clientName, entityName (required); clientId, userId, clientType,
+//   repId, repName, visitDate, notes, summary, tasks, status, createdAt, updatedAt
+//
+// Collection: agreements
+// Document ID: {agreementId}
+// Fields: id, clientId, details, status (required); userId, clientName, entityName,
+//   clientPhone, type, typeLabel, deliveredDetails, deliveredAt, deliveredBy,
+//   invoiceNumber, invoiceAttachment, notes, agreementDate, createdAt, updatedAt
+//
+// Collection: complaints
+// Document ID: {complaintId}
+// Fields: id, subject, content (required); clientId, userId, clientName, entityName,
+//   clientPhone, clientRole, type, typeLabel, priority, status, isAnonymous,
+//   attachment, adminReply, repliedAt, repliedBy, createdAt, updatedAt
+//
+// Collection: trash_archive
+// Document ID: {itemId}
+// Fields: id, itemType, title, originalId, deletedAt (required); subtitle, deletedBy,
+//   data, expiresAt
+//
+// Collection: keep_notes
+// Document ID: {noteId}
+// Fields: id, title (required); userId, clientId, content, color, isPinned, isArchived,
+//   labels, checklist, clientName, clientEntityName, createdAt, updatedAt
+//
+// Collection: server_secrets
+// Document ID: {secretId} (Admin SDK only — all client access denied)
+//
+// ===============================================================
+
 service cloud.firestore {
   match /databases/{database}/documents {
-    // Default deny safety net
+    // 0. Global Default-Deny Safety Net
     match /{document=**} {
       allow read, write: if false;
     }
 
-    // Core helper primitives
+    // ===============================================================
+    // Core Helper Functions
+    // ===============================================================
     function isSignedIn() {
       return request.auth != null;
     }
@@ -23,7 +103,21 @@ service cloud.firestore {
       return resource.data;
     }
 
-    // Tiered identity helpers (verified email/phone bootstrap + Firestore role lookup)
+    function isOptionalString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isOptionalNullableString(data, field, maxLen) {
+      return !(field in data) || data[field] == null || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isOptionalBool(data, field) {
+      return !(field in data) || data[field] is bool;
+    }
+
+    // ===============================================================
+    // Tiered Identity Helpers (Verified Email/Phone + DB Role Lookup)
+    // ===============================================================
     function isSuperAdminUser() {
       return isSignedIn() && (
         (request.auth.token.email != null &&
@@ -60,211 +154,343 @@ service cloud.firestore {
 
     function isDocOwner(data) {
       return isSignedIn() && (
-        (data.keys().hasAny(['userId']) && data.userId == request.auth.uid) ||
-        (data.keys().hasAny(['clientId']) && data.clientId == request.auth.uid)
+        ('userId' in data && data.userId == request.auth.uid) ||
+        ('clientId' in data && data.clientId == request.auth.uid)
       );
     }
 
     // Ensures neither userId nor clientId can point to another user on client-created records
     function isStrictCreatorOwner(data) {
       return isDocOwner(data) &&
-        (!data.keys().hasAny(['userId']) || data.userId == request.auth.uid) &&
-        (!data.keys().hasAny(['clientId']) || data.clientId == request.auth.uid);
+        (!('userId' in data) || data.userId == request.auth.uid) &&
+        (!('clientId' in data) || data.clientId == request.auth.uid);
     }
 
     function isApprovalRequiredForNewClient() {
       return !exists(/databases/$(database)/documents/settings/app_config) ||
-        !get(/databases/$(database)/documents/settings/app_config).data.keys().hasAny(['requireApprovalForNewClients']) ||
+        !('requireApprovalForNewClients' in get(/databases/$(database)/documents/settings/app_config).data) ||
         get(/databases/$(database)/documents/settings/app_config).data.requireApprovalForNewClients == true;
     }
 
-    // Schema validation helpers (Validation Blueprints)
+    // ===============================================================
+    // Domain Schema Validators (Anti-Update-Gap & Anti-Shadow-Field)
+    // ===============================================================
     function isValidUser(data) {
       return data.keys().hasAll(['id', 'name', 'role']) &&
+        data.keys().hasOnly([
+          'id', 'userId', 'phone', 'email', 'name', 'role', 'entityName',
+          'location', 'notes', 'avatar', 'isApproved', 'status',
+          'confirmationCode', 'deviceRegistered', 'fcmToken', 'fcmTokens',
+          'fcmUpdatedAt', 'orcidId', 'permissions', 'createdAt', 'updatedAt'
+        ]) &&
         data.id is string && data.id.size() > 0 && data.id.size() <= 128 &&
         data.name is string && data.name.size() > 0 && data.name.size() <= 128 &&
         data.role in ['pharmacy', 'doctor', 'rep', 'admin'] &&
-        (!data.keys().hasAny(['userId']) || (data.userId is string && data.userId.size() <= 128)) &&
-        (!data.keys().hasAny(['phone']) || (data.phone is string && data.phone.size() <= 32)) &&
-        (!data.keys().hasAny(['email']) || (data.email is string && data.email.size() <= 256)) &&
-        (!data.keys().hasAny(['entityName']) || (data.entityName is string && data.entityName.size() <= 128)) &&
-        (!data.keys().hasAny(['location']) || (data.location is string && data.location.size() <= 256)) &&
-        (!data.keys().hasAny(['notes']) || (data.notes is string && data.notes.size() <= 1000)) &&
-        (!data.keys().hasAny(['avatar']) || (data.avatar is string && data.avatar.size() <= 500000)) &&
-        (!data.keys().hasAny(['status']) || data.status in ['approved', 'pending_approval', 'suspended', 'rejected']) &&
-        (!data.keys().hasAny(['isApproved']) || data.isApproved is bool) &&
-        (!data.keys().hasAny(['deviceRegistered']) || data.deviceRegistered is bool) &&
-        (!data.keys().hasAny(['confirmationCode']) || (data.confirmationCode is string && data.confirmationCode.size() <= 32)) &&
-        (!data.keys().hasAny(['orcidId']) || (data.orcidId is string && data.orcidId.size() <= 64)) &&
-        (!data.keys().hasAny(['createdAt']) || (data.createdAt is string && data.createdAt.size() <= 64)) &&
-        (!data.keys().hasAny(['fcmUpdatedAt']) || (data.fcmUpdatedAt is string && data.fcmUpdatedAt.size() <= 64)) &&
-        (!data.keys().hasAny(['fcmToken']) || (data.fcmToken is string && data.fcmToken.size() <= 512)) &&
-        (!data.keys().hasAny(['fcmTokens']) || (data.fcmTokens is list && data.fcmTokens.size() <= 20 && (data.fcmTokens.size() == 0 || data.fcmTokens[0] is string))) &&
-        (!data.keys().hasAny(['permissions']) || data.permissions is map);
+        isOptionalString(data, 'userId', 128) &&
+        isOptionalString(data, 'phone', 32) &&
+        isOptionalString(data, 'email', 256) &&
+        isOptionalString(data, 'entityName', 128) &&
+        isOptionalString(data, 'location', 256) &&
+        isOptionalString(data, 'notes', 1000) &&
+        isOptionalString(data, 'avatar', 500000) &&
+        (!('status' in data) || data.status in ['approved', 'pending_approval', 'suspended', 'rejected']) &&
+        isOptionalBool(data, 'isApproved') &&
+        isOptionalBool(data, 'deviceRegistered') &&
+        isOptionalString(data, 'confirmationCode', 32) &&
+        isOptionalString(data, 'orcidId', 64) &&
+        isOptionalString(data, 'createdAt', 64) &&
+        isOptionalString(data, 'updatedAt', 64) &&
+        isOptionalString(data, 'fcmUpdatedAt', 64) &&
+        isOptionalString(data, 'fcmToken', 512) &&
+        (!('fcmTokens' in data) || (
+          data.fcmTokens is list &&
+          data.fcmTokens.size() <= 20 &&
+          (data.fcmTokens.size() == 0 || (data.fcmTokens[0] is string && data.fcmTokens[0].size() <= 512))
+        )) &&
+        (!('permissions' in data) || (
+          data.permissions is map &&
+          data.permissions.keys().hasOnly([
+            'canAccessStockReports', 'canReceiveTargetedNotifications',
+            'canExportReports', 'canViewVisits', 'canViewAgreements'
+          ])
+        ));
     }
 
     function isValidProduct(data) {
       return data.keys().hasAll(['id', 'name']) &&
+        data.keys().hasOnly([
+          'id', 'name', 'scientificName', 'activeIngredient', 'dosageForm',
+          'category', 'price', 'unit', 'bonus', 'description', 'image',
+          'imageUrl', 'qrCode', 'barcode', 'stock', 'lowStockThreshold',
+          'isAvailable', 'createdAt', 'updatedAt'
+        ]) &&
         data.id is string && data.id.size() > 0 && data.id.size() <= 128 &&
         data.name is string && data.name.size() > 0 && data.name.size() <= 256 &&
-        (!data.keys().hasAny(['scientificName']) || (data.scientificName is string && data.scientificName.size() <= 256)) &&
-        (!data.keys().hasAny(['activeIngredient']) || (data.activeIngredient is string && data.activeIngredient.size() <= 256)) &&
-        (!data.keys().hasAny(['dosageForm']) || (data.dosageForm is string && data.dosageForm.size() <= 128)) &&
-        (!data.keys().hasAny(['category']) || (data.category is string && data.category.size() <= 128)) &&
-        (!data.keys().hasAny(['price']) || (data.price is string && data.price.size() <= 64)) &&
-        (!data.keys().hasAny(['unit']) || (data.unit is string && data.unit.size() <= 64)) &&
-        (!data.keys().hasAny(['bonus']) || (data.bonus is string && data.bonus.size() <= 128)) &&
-        (!data.keys().hasAny(['description']) || (data.description is string && data.description.size() <= 2000)) &&
-        (!data.keys().hasAny(['image']) || (data.image is string && data.image.size() <= 500000)) &&
-        (!data.keys().hasAny(['imageUrl']) || (data.imageUrl is string && data.imageUrl.size() <= 2048)) &&
-        (!data.keys().hasAny(['qrCode']) || (data.qrCode is string && data.qrCode.size() <= 256)) &&
-        (!data.keys().hasAny(['barcode']) || (data.barcode is string && data.barcode.size() <= 128)) &&
-        (!data.keys().hasAny(['stock']) || (data.stock is number && data.stock >= 0)) &&
-        (!data.keys().hasAny(['lowStockThreshold']) || (data.lowStockThreshold is number && data.lowStockThreshold >= 0)) &&
-        (!data.keys().hasAny(['isAvailable']) || data.isAvailable is bool) &&
-        (!data.keys().hasAny(['createdAt']) || (data.createdAt is string && data.createdAt.size() <= 64));
+        isOptionalString(data, 'scientificName', 256) &&
+        isOptionalString(data, 'activeIngredient', 256) &&
+        isOptionalString(data, 'dosageForm', 128) &&
+        isOptionalString(data, 'category', 128) &&
+        isOptionalString(data, 'price', 64) &&
+        isOptionalString(data, 'unit', 64) &&
+        isOptionalString(data, 'bonus', 128) &&
+        isOptionalString(data, 'description', 2000) &&
+        isOptionalString(data, 'image', 500000) &&
+        isOptionalString(data, 'imageUrl', 2048) &&
+        isOptionalString(data, 'qrCode', 256) &&
+        isOptionalString(data, 'barcode', 128) &&
+        (!('stock' in data) || (data.stock is number && data.stock >= 0)) &&
+        (!('lowStockThreshold' in data) || (data.lowStockThreshold is number && data.lowStockThreshold >= 0)) &&
+        isOptionalBool(data, 'isAvailable') &&
+        isOptionalString(data, 'createdAt', 64) &&
+        isOptionalString(data, 'updatedAt', 64);
     }
 
     function isValidSettings(data) {
-      return !data.keys().hasAny(['adminPasscodeHash', 'geminiWebhookSecret']) &&
-        (!data.keys().hasAny(['requireApprovalForNewClients']) || data.requireApprovalForNewClients is bool) &&
-        (!data.keys().hasAny(['requireApprovalForNewAccounts']) || data.requireApprovalForNewAccounts is bool) &&
-        (!data.keys().hasAny(['singlePhonePerDevice']) || data.singlePhonePerDevice is bool) &&
-        (!data.keys().hasAny(['autoApproveKnownNumbers']) || data.autoApproveKnownNumbers is bool) &&
-        (!data.keys().hasAny(['enableVisitTracking']) || data.enableVisitTracking is bool) &&
-        (!data.keys().hasAny(['drProfileAvatar']) || (data.drProfileAvatar is string && data.drProfileAvatar.size() <= 500000)) &&
-        (!data.keys().hasAny(['productCategories']) || (data.productCategories is list && data.productCategories.size() <= 100 && (data.productCategories.size() == 0 || data.productCategories[0] is string))) &&
-        (!data.keys().hasAny(['categoryColors']) || data.categoryColors is map);
+      return data.keys().hasOnly([
+          'requireApprovalForNewClients', 'requireApprovalForNewAccounts',
+          'singlePhonePerDevice', 'autoApproveKnownNumbers', 'enableVisitTracking',
+          'drProfileAvatar', 'productCategories', 'categoryColors', 'updatedAt'
+        ]) &&
+        !data.keys().hasAny(['adminPasscodeHash', 'geminiWebhookSecret']) &&
+        isOptionalBool(data, 'requireApprovalForNewClients') &&
+        isOptionalBool(data, 'requireApprovalForNewAccounts') &&
+        isOptionalBool(data, 'singlePhonePerDevice') &&
+        isOptionalBool(data, 'autoApproveKnownNumbers') &&
+        isOptionalBool(data, 'enableVisitTracking') &&
+        isOptionalString(data, 'drProfileAvatar', 500000) &&
+        (!('productCategories' in data) || (
+          data.productCategories is list &&
+          data.productCategories.size() <= 100 &&
+          (data.productCategories.size() == 0 || (data.productCategories[0] is string && data.productCategories[0].size() <= 128))
+        )) &&
+        (!('categoryColors' in data) || (data.categoryColors is map && data.categoryColors.size() <= 100)) &&
+        isOptionalString(data, 'updatedAt', 64);
     }
 
     function isValidNotification(data) {
       return data.keys().hasAll(['id', 'title', 'message']) &&
+        data.keys().hasOnly([
+          'id', 'title', 'message', 'type', 'targetClientId', 'targetUserId',
+          'targetClientName', 'sentVia', 'deliveryStatus', 'isArchived',
+          'archivedAt', 'createdAt', 'updatedAt'
+        ]) &&
         data.id is string && data.id.size() > 0 && data.id.size() <= 128 &&
         data.title is string && data.title.size() > 0 && data.title.size() <= 128 &&
         data.message is string && data.message.size() > 0 && data.message.size() <= 1000 &&
-        (!data.keys().hasAny(['type']) || data.type in ['broadcast', 'target']) &&
-        (!data.keys().hasAny(['targetClientId']) || (data.targetClientId is string && data.targetClientId.size() <= 128)) &&
-        (!data.keys().hasAny(['targetUserId']) || (data.targetUserId is string && data.targetUserId.size() <= 128)) &&
-        (!data.keys().hasAny(['targetClientName']) || (data.targetClientName is string && data.targetClientName.size() <= 128)) &&
-        (!data.keys().hasAny(['isArchived']) || data.isArchived is bool) &&
-        (!data.keys().hasAny(['archivedAt']) || (data.archivedAt is string && data.archivedAt.size() <= 64)) &&
-        (!data.keys().hasAny(['createdAt']) || (data.createdAt is string && data.createdAt.size() <= 64));
+        (!('type' in data) || data.type in ['broadcast', 'target']) &&
+        isOptionalString(data, 'targetClientId', 128) &&
+        isOptionalString(data, 'targetUserId', 128) &&
+        isOptionalString(data, 'targetClientName', 128) &&
+        (!('sentVia' in data) || data.sentVia in ['cloud_function', 'system', 'manual']) &&
+        (!('deliveryStatus' in data) || data.deliveryStatus in ['sent', 'delivered', 'queued']) &&
+        isOptionalBool(data, 'isArchived') &&
+        isOptionalNullableString(data, 'archivedAt', 64) &&
+        isOptionalString(data, 'createdAt', 64) &&
+        isOptionalString(data, 'updatedAt', 64);
     }
 
     function isValidOrder(data) {
       return data.keys().hasAll(['id', 'status']) &&
+        data.keys().hasOnly([
+          'id', 'clientId', 'userId', 'clientName', 'entityName', 'items',
+          'total', 'status', 'notes', 'syncStatus', 'syncedAt', 'syncError',
+          'isArchived', 'archivedAt', 'createdAt', 'respondedAt',
+          'approvedAt', 'completedAt', 'updatedAt'
+        ]) &&
         data.id is string && data.id.size() > 0 && data.id.size() <= 128 &&
         data.status in ['pending', 'approved', 'processing', 'completed', 'cancelled'] &&
-        (!data.keys().hasAny(['clientId']) || (data.clientId is string && data.clientId.size() <= 128)) &&
-        (!data.keys().hasAny(['userId']) || (data.userId is string && data.userId.size() <= 128)) &&
-        (!data.keys().hasAny(['clientName']) || (data.clientName is string && data.clientName.size() <= 128)) &&
-        (!data.keys().hasAny(['entityName']) || (data.entityName is string && data.entityName.size() <= 128)) &&
-        (!data.keys().hasAny(['notes']) || (data.notes is string && data.notes.size() <= 1000)) &&
-        (!data.keys().hasAny(['isArchived']) || data.isArchived is bool) &&
-        (!data.keys().hasAny(['archivedAt']) || (data.archivedAt is string && data.archivedAt.size() <= 64)) &&
-        (!data.keys().hasAny(['createdAt']) || (data.createdAt is string && data.createdAt.size() <= 64)) &&
-        (!data.keys().hasAny(['respondedAt']) || (data.respondedAt is string && data.respondedAt.size() <= 64)) &&
-        (!data.keys().hasAny(['approvedAt']) || (data.approvedAt is string && data.approvedAt.size() <= 64)) &&
-        (!data.keys().hasAny(['completedAt']) || (data.completedAt is string && data.completedAt.size() <= 64)) &&
-        (!data.keys().hasAny(['updatedAt']) || (data.updatedAt is string && data.updatedAt.size() <= 64)) &&
-        (!data.keys().hasAny(['items']) || (data.items is list && data.items.size() > 0 && data.items.size() <= 100 && data.items[0] is map));
+        isOptionalString(data, 'clientId', 128) &&
+        isOptionalString(data, 'userId', 128) &&
+        isOptionalString(data, 'clientName', 128) &&
+        isOptionalString(data, 'entityName', 128) &&
+        (!('total' in data) || (data.total is number && data.total >= 0)) &&
+        isOptionalString(data, 'notes', 1000) &&
+        (!('syncStatus' in data) || data.syncStatus in ['synced', 'pending_sync', 'failed_sync']) &&
+        isOptionalString(data, 'syncedAt', 64) &&
+        isOptionalString(data, 'syncError', 512) &&
+        isOptionalBool(data, 'isArchived') &&
+        isOptionalNullableString(data, 'archivedAt', 64) &&
+        isOptionalString(data, 'createdAt', 64) &&
+        isOptionalString(data, 'respondedAt', 64) &&
+        isOptionalString(data, 'approvedAt', 64) &&
+        isOptionalString(data, 'completedAt', 64) &&
+        isOptionalString(data, 'updatedAt', 64) &&
+        (!('items' in data) || (
+          data.items is list &&
+          data.items.size() <= 100 &&
+          (data.items.size() == 0 || data.items[0] is map)
+        ));
     }
 
     function isValidStockReport(data) {
       return data.keys().hasAll(['id', 'productId', 'remainingQty']) &&
+        data.keys().hasOnly([
+          'id', 'clientId', 'userId', 'clientName', 'entityName', 'productId',
+          'productName', 'remainingQty', 'reportedAt', 'syncStatus', 'syncedAt',
+          'syncError', 'isCritical', 'isWarning', 'urgencyLevel',
+          'criticalAlertThreshold', 'repNotes', 'auditedByRepId',
+          'auditedByRepName', 'clientPhone', 'location', 'updatedAt'
+        ]) &&
         data.id is string && data.id.size() > 0 && data.id.size() <= 128 &&
         data.productId is string && data.productId.size() > 0 && data.productId.size() <= 128 &&
         data.remainingQty is number && data.remainingQty >= 0 &&
-        (!data.keys().hasAny(['clientId']) || (data.clientId is string && data.clientId.size() <= 128)) &&
-        (!data.keys().hasAny(['userId']) || (data.userId is string && data.userId.size() <= 128)) &&
-        (!data.keys().hasAny(['clientName']) || (data.clientName is string && data.clientName.size() <= 128)) &&
-        (!data.keys().hasAny(['entityName']) || (data.entityName is string && data.entityName.size() <= 128)) &&
-        (!data.keys().hasAny(['productName']) || (data.productName is string && data.productName.size() <= 256)) &&
-        (!data.keys().hasAny(['repNotes']) || (data.repNotes is string && data.repNotes.size() <= 1000)) &&
-        (!data.keys().hasAny(['reportedAt']) || (data.reportedAt is string && data.reportedAt.size() <= 64));
+        isOptionalString(data, 'clientId', 128) &&
+        isOptionalString(data, 'userId', 128) &&
+        isOptionalString(data, 'clientName', 128) &&
+        isOptionalString(data, 'entityName', 128) &&
+        isOptionalString(data, 'productName', 256) &&
+        isOptionalString(data, 'repNotes', 1000) &&
+        isOptionalString(data, 'reportedAt', 64) &&
+        (!('syncStatus' in data) || data.syncStatus in ['synced', 'pending_sync', 'failed_sync']) &&
+        isOptionalString(data, 'syncedAt', 64) &&
+        isOptionalString(data, 'syncError', 512) &&
+        isOptionalBool(data, 'isCritical') &&
+        isOptionalBool(data, 'isWarning') &&
+        (!('urgencyLevel' in data) || data.urgencyLevel in ['critical', 'warning', 'normal']) &&
+        (!('criticalAlertThreshold' in data) || (data.criticalAlertThreshold is number && data.criticalAlertThreshold >= 0)) &&
+        isOptionalString(data, 'auditedByRepId', 128) &&
+        isOptionalString(data, 'auditedByRepName', 128) &&
+        isOptionalString(data, 'clientPhone', 32) &&
+        isOptionalString(data, 'location', 256) &&
+        isOptionalString(data, 'updatedAt', 64);
     }
 
     function isValidVisit(data) {
       return data.keys().hasAll(['id', 'clientName', 'entityName']) &&
+        data.keys().hasOnly([
+          'id', 'clientId', 'userId', 'clientName', 'entityName', 'clientType',
+          'repId', 'repName', 'visitDate', 'notes', 'summary', 'tasks',
+          'status', 'createdAt', 'updatedAt'
+        ]) &&
         data.id is string && data.id.size() > 0 && data.id.size() <= 128 &&
         data.clientName is string && data.clientName.size() <= 128 &&
         data.entityName is string && data.entityName.size() <= 128 &&
-        (!data.keys().hasAny(['clientId']) || (data.clientId is string && data.clientId.size() <= 128)) &&
-        (!data.keys().hasAny(['userId']) || (data.userId is string && data.userId.size() <= 128)) &&
-        (!data.keys().hasAny(['clientType']) || data.clientType in ['pharmacy', 'doctor']) &&
-        (!data.keys().hasAny(['status']) || data.status in ['scheduled', 'completed', 'in_progress', 'cancelled']) &&
-        (!data.keys().hasAny(['notes']) || (data.notes is string && data.notes.size() <= 1000)) &&
-        (!data.keys().hasAny(['summary']) || (data.summary is string && data.summary.size() <= 2000)) &&
-        (!data.keys().hasAny(['tasks']) || (data.tasks is list && data.tasks.size() <= 50 && (data.tasks.size() == 0 || data.tasks[0] is map))) &&
-        (!data.keys().hasAny(['visitDate']) || (data.visitDate is string && data.visitDate.size() <= 64)) &&
-        (!data.keys().hasAny(['createdAt']) || (data.createdAt is string && data.createdAt.size() <= 64));
+        isOptionalString(data, 'clientId', 128) &&
+        isOptionalString(data, 'userId', 128) &&
+        (!('clientType' in data) || data.clientType in ['pharmacy', 'doctor']) &&
+        isOptionalString(data, 'repId', 128) &&
+        isOptionalString(data, 'repName', 128) &&
+        (!('status' in data) || data.status in ['scheduled', 'completed', 'in_progress', 'cancelled']) &&
+        isOptionalString(data, 'notes', 1000) &&
+        isOptionalString(data, 'summary', 2000) &&
+        (!('tasks' in data) || (data.tasks is list && data.tasks.size() <= 50 && (data.tasks.size() == 0 || data.tasks[0] is map))) &&
+        isOptionalString(data, 'visitDate', 64) &&
+        isOptionalString(data, 'createdAt', 64) &&
+        isOptionalString(data, 'updatedAt', 64);
     }
 
     function isValidAgreement(data) {
       return data.keys().hasAll(['id', 'clientId', 'details', 'status']) &&
+        data.keys().hasOnly([
+          'id', 'clientId', 'userId', 'clientName', 'entityName', 'clientPhone',
+          'type', 'typeLabel', 'details', 'agreementDate', 'status',
+          'deliveredDetails', 'deliveredAt', 'deliveredBy', 'invoiceNumber',
+          'invoiceAttachment', 'notes', 'createdAt', 'updatedAt'
+        ]) &&
         data.id is string && data.id.size() > 0 && data.id.size() <= 128 &&
         data.clientId is string && data.clientId.size() > 0 && data.clientId.size() <= 128 &&
         data.details is string && data.details.size() > 0 && data.details.size() <= 3000 &&
         data.status in ['pending', 'delivered', 'cancelled'] &&
-        (!data.keys().hasAny(['userId']) || (data.userId is string && data.userId.size() <= 128)) &&
-        (!data.keys().hasAny(['clientName']) || (data.clientName is string && data.clientName.size() <= 128)) &&
-        (!data.keys().hasAny(['entityName']) || (data.entityName is string && data.entityName.size() <= 128)) &&
-        (!data.keys().hasAny(['clientPhone']) || (data.clientPhone is string && data.clientPhone.size() <= 32)) &&
-        (!data.keys().hasAny(['type']) || data.type in ['bonus', 'samples', 'gift_support', 'discount_terms', 'other']) &&
-        (!data.keys().hasAny(['typeLabel']) || (data.typeLabel is string && data.typeLabel.size() <= 64)) &&
-        (!data.keys().hasAny(['deliveredDetails']) || (data.deliveredDetails is string && data.deliveredDetails.size() <= 3000)) &&
-        (!data.keys().hasAny(['deliveredBy']) || (data.deliveredBy is string && data.deliveredBy.size() <= 128)) &&
-        (!data.keys().hasAny(['invoiceNumber']) || (data.invoiceNumber is string && data.invoiceNumber.size() <= 64)) &&
-        (!data.keys().hasAny(['invoiceAttachment']) || (data.invoiceAttachment is string && data.invoiceAttachment.size() <= 500000)) &&
-        (!data.keys().hasAny(['notes']) || (data.notes is string && data.notes.size() <= 1000)) &&
-        (!data.keys().hasAny(['agreementDate']) || (data.agreementDate is string && data.agreementDate.size() <= 64)) &&
-        (!data.keys().hasAny(['deliveredAt']) || (data.deliveredAt is string && data.deliveredAt.size() <= 64)) &&
-        (!data.keys().hasAny(['createdAt']) || (data.createdAt is string && data.createdAt.size() <= 64)) &&
-        (!data.keys().hasAny(['updatedAt']) || (data.updatedAt is string && data.updatedAt.size() <= 64));
+        isOptionalString(data, 'userId', 128) &&
+        isOptionalString(data, 'clientName', 128) &&
+        isOptionalString(data, 'entityName', 128) &&
+        isOptionalString(data, 'clientPhone', 32) &&
+        (!('type' in data) || data.type in ['bonus', 'samples', 'gift_support', 'discount_terms', 'other']) &&
+        isOptionalString(data, 'typeLabel', 64) &&
+        isOptionalString(data, 'deliveredDetails', 3000) &&
+        isOptionalString(data, 'deliveredBy', 128) &&
+        isOptionalString(data, 'invoiceNumber', 64) &&
+        isOptionalString(data, 'invoiceAttachment', 500000) &&
+        isOptionalString(data, 'notes', 1000) &&
+        isOptionalString(data, 'agreementDate', 64) &&
+        isOptionalString(data, 'deliveredAt', 64) &&
+        isOptionalString(data, 'createdAt', 64) &&
+        isOptionalString(data, 'updatedAt', 64);
     }
 
     function isValidComplaint(data) {
       return data.keys().hasAll(['id', 'subject', 'content']) &&
+        data.keys().hasOnly([
+          'id', 'clientId', 'userId', 'clientName', 'entityName', 'clientPhone',
+          'clientRole', 'type', 'typeLabel', 'subject', 'content', 'priority',
+          'status', 'isAnonymous', 'attachment', 'adminReply', 'repliedAt',
+          'repliedBy', 'createdAt', 'updatedAt'
+        ]) &&
         data.id is string && data.id.size() > 0 && data.id.size() <= 128 &&
         data.subject is string && data.subject.size() <= 256 &&
         data.content is string && data.content.size() > 0 && data.content.size() <= 3000 &&
-        (!data.keys().hasAny(['clientId']) || (data.clientId is string && data.clientId.size() <= 128)) &&
-        (!data.keys().hasAny(['userId']) || (data.userId is string && data.userId.size() <= 128)) &&
-        (!data.keys().hasAny(['clientName']) || (data.clientName is string && data.clientName.size() <= 128)) &&
-        (!data.keys().hasAny(['entityName']) || (data.entityName is string && data.entityName.size() <= 128)) &&
-        (!data.keys().hasAny(['clientPhone']) || (data.clientPhone is string && data.clientPhone.size() <= 32)) &&
-        (!data.keys().hasAny(['status']) || data.status in ['pending', 'in_progress', 'reviewed', 'resolved', 'closed']) &&
-        (!data.keys().hasAny(['createdAt']) || (data.createdAt is string && data.createdAt.size() <= 64)) &&
-        (!data.keys().hasAny(['updatedAt']) || (data.updatedAt is string && data.updatedAt.size() <= 64));
+        isOptionalString(data, 'clientId', 128) &&
+        isOptionalString(data, 'userId', 128) &&
+        isOptionalString(data, 'clientName', 128) &&
+        isOptionalString(data, 'entityName', 128) &&
+        isOptionalString(data, 'clientPhone', 32) &&
+        (!('clientRole' in data) || data.clientRole in ['pharmacy', 'doctor', 'rep', 'admin']) &&
+        (!('type' in data) || data.type in ['complaint', 'suggestion', 'quality_issue', 'financial_bonus', 'compliment', 'other']) &&
+        isOptionalString(data, 'typeLabel', 64) &&
+        (!('priority' in data) || data.priority in ['normal', 'medium', 'urgent']) &&
+        (!('status' in data) || data.status in ['pending', 'in_progress', 'reviewed', 'resolved', 'closed']) &&
+        isOptionalBool(data, 'isAnonymous') &&
+        isOptionalString(data, 'attachment', 500000) &&
+        isOptionalString(data, 'adminReply', 3000) &&
+        isOptionalString(data, 'repliedAt', 64) &&
+        isOptionalString(data, 'repliedBy', 128) &&
+        isOptionalString(data, 'createdAt', 64) &&
+        isOptionalString(data, 'updatedAt', 64);
     }
 
     function isValidKeepNote(data) {
       return data.keys().hasAll(['id', 'title']) &&
+        data.keys().hasOnly([
+          'id', 'userId', 'clientId', 'title', 'content', 'color', 'isPinned',
+          'isArchived', 'labels', 'checklist', 'clientName', 'clientEntityName',
+          'createdAt', 'updatedAt'
+        ]) &&
         data.id is string && data.id.size() > 0 && data.id.size() <= 128 &&
         data.title is string && data.title.size() <= 256 &&
-        (!data.keys().hasAny(['userId']) || (data.userId is string && data.userId.size() <= 128)) &&
-        (!data.keys().hasAny(['clientId']) || (data.clientId is string && data.clientId.size() <= 128)) &&
-        (!data.keys().hasAny(['content']) || (data.content is string && data.content.size() <= 10000)) &&
-        (!data.keys().hasAny(['color']) || (data.color is string && data.color.size() <= 64)) &&
-        (!data.keys().hasAny(['isPinned']) || data.isPinned is bool) &&
-        (!data.keys().hasAny(['isArchived']) || data.isArchived is bool) &&
-        (!data.keys().hasAny(['labels']) || (data.labels is list && data.labels.size() <= 20 && (data.labels.size() == 0 || data.labels[0] is string))) &&
-        (!data.keys().hasAny(['createdAt']) || (data.createdAt is string && data.createdAt.size() <= 64)) &&
-        (!data.keys().hasAny(['updatedAt']) || (data.updatedAt is string && data.updatedAt.size() <= 64));
+        isOptionalString(data, 'userId', 128) &&
+        isOptionalString(data, 'clientId', 128) &&
+        isOptionalString(data, 'content', 10000) &&
+        isOptionalString(data, 'color', 64) &&
+        isOptionalBool(data, 'isPinned') &&
+        isOptionalBool(data, 'isArchived') &&
+        (!('labels' in data) || (
+          data.labels is list &&
+          data.labels.size() <= 20 &&
+          (data.labels.size() == 0 || (data.labels[0] is string && data.labels[0].size() <= 64))
+        )) &&
+        (!('checklist' in data) || (
+          data.checklist is list &&
+          data.checklist.size() <= 100 &&
+          (data.checklist.size() == 0 || data.checklist[0] is map)
+        )) &&
+        isOptionalString(data, 'clientName', 128) &&
+        isOptionalString(data, 'clientEntityName', 128) &&
+        isOptionalString(data, 'createdAt', 64) &&
+        isOptionalString(data, 'updatedAt', 64);
     }
 
     function isValidTrashItem(data) {
       return data.keys().hasAll(['id', 'itemType', 'title', 'originalId', 'deletedAt']) &&
+        data.keys().hasOnly([
+          'id', 'itemType', 'title', 'subtitle', 'originalId', 'deletedAt',
+          'deletedBy', 'data', 'expiresAt'
+        ]) &&
         data.id is string && data.id.size() > 0 && data.id.size() <= 128 &&
         data.itemType in ['order', 'agreement', 'product', 'client', 'complaint', 'category', 'other'] &&
         data.title is string && data.title.size() <= 256 &&
         data.originalId is string && data.originalId.size() > 0 && data.originalId.size() <= 128 &&
         data.deletedAt is string && data.deletedAt.size() <= 64 &&
-        (!data.keys().hasAny(['subtitle']) || (data.subtitle is string && data.subtitle.size() <= 256)) &&
-        (!data.keys().hasAny(['deletedBy']) || (data.deletedBy is string && data.deletedBy.size() <= 128));
+        isOptionalString(data, 'subtitle', 256) &&
+        isOptionalString(data, 'deletedBy', 128) &&
+        (!('data' in data) || data.data is map) &&
+        isOptionalString(data, 'expiresAt', 64);
     }
 
-    // 1. Users - Strict PII isolation & anti-privilege-escalation
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // 1. Users - Strict PII isolation, action-based owner update & anti-privilege-escalation
     match /users/{userId} {
       allow list: if isPrivileged();
       allow get: if isValidId(userId) && (isOwner(userId) || isPrivileged());
@@ -272,13 +498,15 @@ service cloud.firestore {
         isPrivileged() || (
           isOwner(userId) &&
           incoming().id == request.auth.uid &&
+          (!('userId' in incoming()) || incoming().userId == request.auth.uid) &&
           incoming().role in ['pharmacy', 'doctor'] &&
-          !incoming().keys().hasAny(['permissions']) && (
-            !isApprovalRequiredForNewClient() || (
-              incoming().keys().hasAll(['isApproved', 'status']) &&
-              incoming().isApproved == false &&
-              incoming().status == 'pending_approval'
-            )
+          !incoming().keys().hasAny(['permissions', 'confirmationCode']) && (
+            !isApprovalRequiredForNewClient()
+              ? ((!('isApproved' in incoming()) || incoming().isApproved == true) &&
+                 (!('status' in incoming()) || incoming().status == 'approved'))
+              : (incoming().keys().hasAll(['isApproved', 'status']) &&
+                 incoming().isApproved == false &&
+                 incoming().status == 'pending_approval')
           )
         )
       );
@@ -287,13 +515,17 @@ service cloud.firestore {
           isOwner(userId) &&
           incoming().id == existing().id &&
           incoming().role == existing().role &&
-          !incoming().diff(existing()).affectedKeys().hasAny(['role', 'isApproved', 'status', 'id', 'permissions', 'confirmationCode', 'createdAt'])
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'phone', 'email', 'entityName', 'location', 'notes',
+            'avatar', 'fcmToken', 'fcmTokens', 'fcmUpdatedAt', 'orcidId',
+            'deviceRegistered', 'updatedAt'
+          ])
         )
       );
       allow delete: if isValidId(userId) && isPrivileged();
     }
 
-    // 2. Products - Public catalog read, Rep/Admin write
+    // 2. Products - Public medical catalog read, Rep/Admin write
     match /products/{productId} {
       allow list: if true;
       allow get: if isValidId(productId);
@@ -301,7 +533,7 @@ service cloud.firestore {
       allow delete: if isValidId(productId) && isPrivileged();
     }
 
-    // 3. Settings - Public branding/category read, Rep/Admin write (without server secret fields)
+    // 3. Settings - Public branding/category read, Rep/Admin write (server secrets isolated)
     match /settings/{settingId} {
       allow list: if true;
       allow get: if isValidId(settingId);
@@ -322,8 +554,8 @@ service cloud.firestore {
         isPrivileged() || (
           isSignedIn() && (
             existing().type == 'broadcast' ||
-            (existing().keys().hasAny(['targetClientId']) && existing().targetClientId == request.auth.uid) ||
-            (existing().keys().hasAny(['targetUserId']) && existing().targetUserId == request.auth.uid)
+            ('targetClientId' in existing() && existing().targetClientId == request.auth.uid) ||
+            ('targetUserId' in existing() && existing().targetUserId == request.auth.uid)
           )
         )
       );
@@ -331,7 +563,7 @@ service cloud.firestore {
       allow delete: if isValidId(notificationId) && isPrivileged();
     }
 
-    // 5. Orders - Owner read/create pending, Rep/Admin full management
+    // 5. Orders - Owner read/create pending/cancel active, Rep/Admin full management
     match /orders/{orderId} {
       allow list: if isPrivileged() || (
         isSignedIn() && (resource.data.userId == request.auth.uid || resource.data.clientId == request.auth.uid)
@@ -340,7 +572,15 @@ service cloud.firestore {
       allow create: if isValidId(orderId) && isSignedIn() && isValidOrder(incoming()) && (
         isPrivileged() || (isStrictCreatorOwner(incoming()) && incoming().status == 'pending')
       );
-      allow update: if isValidId(orderId) && isSignedIn() && isValidOrder(incoming()) && isPrivileged();
+      allow update: if isValidId(orderId) && isSignedIn() && isValidOrder(incoming()) && (
+        isPrivileged() || (
+          isDocOwner(existing()) &&
+          existing().status in ['pending', 'approved'] &&
+          incoming().status == 'cancelled' &&
+          incoming().id == existing().id &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+        )
+      );
       allow delete: if isValidId(orderId) && isPrivileged();
     }
 
@@ -377,14 +617,18 @@ service cloud.firestore {
       allow delete: if isValidId(agreementId) && isPrivileged();
     }
 
-    // 9. Complaints - Owner read/create, Rep/Admin update/delete
+    // 9. Complaints - Owner read/create pending (no adminReply spoof), Rep/Admin update/delete
     match /complaints/{complaintId} {
       allow list: if isPrivileged() || (
         isSignedIn() && (resource.data.userId == request.auth.uid || resource.data.clientId == request.auth.uid)
       );
       allow get: if isValidId(complaintId) && (isPrivileged() || isDocOwner(existing()));
       allow create: if isValidId(complaintId) && isSignedIn() && isValidComplaint(incoming()) && (
-        isPrivileged() || isStrictCreatorOwner(incoming())
+        isPrivileged() || (
+          isStrictCreatorOwner(incoming()) &&
+          (!('status' in incoming()) || incoming().status == 'pending') &&
+          !incoming().keys().hasAny(['adminReply', 'repliedAt', 'repliedBy'])
+        )
       );
       allow update: if isValidId(complaintId) && isSignedIn() && isValidComplaint(incoming()) && isPrivileged();
       allow delete: if isValidId(complaintId) && isPrivileged();
@@ -398,7 +642,7 @@ service cloud.firestore {
       allow delete: if isValidId(itemId) && isPrivileged();
     }
 
-    // 11. Keep Notes
+    // 11. Keep Notes - Owner/Privileged read/write, action-based owner update
     match /keep_notes/{noteId} {
       allow list: if isPrivileged() || (
         isSignedIn() && (resource.data.userId == request.auth.uid || resource.data.clientId == request.auth.uid)
@@ -410,7 +654,11 @@ service cloud.firestore {
       allow update: if isValidId(noteId) && isSignedIn() && isValidKeepNote(incoming()) && (
         isPrivileged() || (
           isDocOwner(existing()) &&
-          !incoming().diff(existing()).affectedKeys().hasAny(['id', 'userId', 'clientId', 'createdAt'])
+          incoming().id == existing().id &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'content', 'color', 'isPinned', 'isArchived',
+            'labels', 'checklist', 'clientName', 'clientEntityName', 'updatedAt'
+          ])
         )
       );
       allow delete: if isValidId(noteId) && (isPrivileged() || isDocOwner(existing()));

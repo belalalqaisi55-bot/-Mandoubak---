@@ -158,11 +158,16 @@ export async function updateUserProfile({
     if (confirmationCode !== undefined) updates.confirmationCode = confirmationCode.trim();
     if (orcidId !== undefined) updates.orcidId = orcidId.trim();
 
-    // 1. Update User Document in Firestore
+    // 1. Update User Document in Firestore (never write plaintext password to Firestore)
     if (isFirebaseConfigured && db && userId) {
       try {
+        const firestoreUpdates = { ...updates };
+        delete firestoreUpdates.password;
+        if (!isDrBelal) {
+          delete firestoreUpdates.confirmationCode;
+        }
         const userDocRef = doc(db, "users", userId);
-        await setDoc(userDocRef, updates, { merge: true });
+        await setDoc(userDocRef, firestoreUpdates, { merge: true });
         console.log(`Firestore user profile ${userId} updated successfully.`);
       } catch (firestoreErr) {
         handleFirestoreError(firestoreErr, OperationType.WRITE, `users/${userId}`);

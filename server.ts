@@ -1,30 +1,40 @@
+import "dotenv/config";
 import express from "express";
 import path from "path";
 import fs from "fs";
 import crypto from "crypto";
-import dotenv from "dotenv";
 import { getApps, initializeApp as initializeAdminApp, cert } from "firebase-admin/app";
 import { getAuth } from "firebase-admin/auth";
 import { getFirestore, Firestore, Query } from "firebase-admin/firestore";
 import { getMessaging as getAdminMessaging } from "firebase-admin/messaging";
 import { GoogleGenAI, Type, ThinkingLevel, GenerateVideosOperation } from "@google/genai";
-
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
-    }
-  }
-});
-
 import axios from 'axios';
 import qs from 'qs';
 import { DEFAULT_PRODUCTS } from "./src/data/defaultProducts.ts";
 import { isTelegramConfigured, notifyTelegramSafely, sendTelegramAlert } from "./lib/telegramAlert.ts";
 
-dotenv.config();
 process.env.DISABLE_HMR = "true";
+
+let cachedAiClient: GoogleGenAI | null = null;
+let cachedAiApiKey = "";
+function getGeminiClient(): GoogleGenAI {
+  const apiKey = (process.env.GEMINI_API_KEY || "").trim();
+  if (!apiKey) {
+    throw new Error("مفتاح GEMINI_API_KEY غير مضبوط في ملف .env أو متغيرات البيئة.");
+  }
+  if (!cachedAiClient || cachedAiApiKey !== apiKey) {
+    cachedAiClient = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          "User-Agent": "aistudio-build",
+        },
+      },
+    });
+    cachedAiApiKey = apiKey;
+  }
+  return cachedAiClient;
+}
 
 export const app = express();
 const PORT = Number(process.env.PORT) || 3000;
@@ -81,7 +91,6 @@ if (fs.existsSync(firebaseConfigPath)) {
         process.env.CLOUD_RUN_JOB ||
         process.env.FUNCTION_TARGET ||
         process.env.GAE_ENV ||
-        process.env.GOOGLE_CLOUD_PROJECT ||
         process.env.GOOGLE_RUNTIME
       );
 
@@ -458,7 +467,7 @@ async function classifySingleProductWithGemini(params: {
 ${categoriesList.map((c, idx) => `${idx + 1}. ${c}`).join("\n")}`;
 
   const { response, modelUsed } = await robustGenerateContent(
-    ai,
+    getGeminiClient(),
     "gemini-4-hydrogen",
     prompt,
     {
@@ -4398,7 +4407,7 @@ async function robustGenerateContent(
   // If search or maps tools requested, attempt first with tools
   if (config.tools && config.tools.length > 0) {
     try {
-      const res = await ai.models.generateContent({
+      const res = await getGeminiClient().models.generateContent({
         model: preferredModel || "gemini-4-hydrogen",
         contents,
         config
@@ -4421,7 +4430,7 @@ async function robustGenerateContent(
   for (const model of candidateModels) {
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        const res = await ai.models.generateContent({
+        const res = await getGeminiClient().models.generateContent({
           model,
           contents,
           config
@@ -5430,7 +5439,7 @@ ${categoriesList.map((c) => `- ${c}`).join("\n")}
 ${itemsPrompt}`;
 
       const { response, modelUsed } = await robustGenerateContent(
-        ai,
+        getGeminiClient(),
         "gemini-4-hydrogen",
         prompt,
         {
@@ -5709,9 +5718,17 @@ app.post("/api/ai/agent-interaction", requireAuth, async (req, res) => {
     return res.status(400).json({ error: "نص الإدخال (input/prompt) مطلوب لبدء المحادثة مع الوكيل الذكي" });
   }
 
+  const geminiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!geminiKey) {
+    return res.status(500).json({
+      success: false,
+      error: "مفتاح GEMINI_API_KEY غير مضبوط على الخادم. يرجى التحقق من Settings > Secrets.",
+    });
+  }
+
   try {
     const ai = new GoogleGenAI({
-      apiKey: process.env.GEMINI_API_KEY,
+      apiKey: geminiKey,
       httpOptions: {
         headers: {
           'User-Agent': 'aistudio-build',
